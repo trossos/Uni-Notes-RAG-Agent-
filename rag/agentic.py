@@ -1,13 +1,10 @@
 from __future__ import annotations
-import os
 import json
 from typing import List, Dict, Tuple
 
-from openai import OpenAI
-
 from .search import search, format_context
 from .config import load_config
-from .utils import dbg
+from .utils import dbg, chat, ensure_ollama
 
 
 PLAN_PROMPT = (
@@ -24,27 +21,20 @@ SYNTH_PROMPT = (
 )
 
 
-def _get_client() -> OpenAI:
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY not set. Export it to enable agentic reasoning.")
-    return OpenAI(api_key=api_key)
-
-
 def propose_queries(task: str, max_queries: int = 5) -> List[str]:
-    client = _get_client()
-    model = load_config().get("OPENAI_MODEL", "gpt-4o-mini")
-    rsp = client.chat.completions.create(
-        model=model,
-        temperature=0.2,
-        messages=[
+    cfg = load_config()
+    model = cfg.get("OLLAMA_CHAT_MODEL", "minimax-m3")
+    ensure_ollama()
+    text = chat(
+        [
             {"role": "system", "content": PLAN_PROMPT},
             {"role": "user", "content": task},
         ],
+        model=model,
+        temperature=0.2,
     )
-    text = rsp.choices[0].message.content or "[]"
     # Be resilient if model returns code fences
-    text = text.strip()
+    text = (text or "").strip()
     if text.startswith("```") or text.startswith("```json"):
         text = text.split("\n", 1)[1].rsplit("```", 1)[0]
     try:
@@ -90,7 +80,6 @@ def _find_header_before(context: str, idx: int) -> str:
 
 
 def synthesize(task: str, grouped_context: List[Tuple[str, str, list[dict]]]) -> Tuple[str, list[dict]]:
-    client = _get_client()
     # Build a structured context block
     parts = []
     used_all: list[dict] = []
@@ -106,7 +95,8 @@ def synthesize(task: str, grouped_context: List[Tuple[str, str, list[dict]]]) ->
         return ("I don't know based on the provided sources.", used_all)
 
     mode = load_config().get("ANSWERING_MODE", "attributive").lower()
-    model = load_config().get("OPENAI_MODEL", "gpt-4o-mini")
+    model = load_config().get("OLLAMA_CHAT_MODEL", "minimax-m3")
+    ensure_ollama()
 
     if mode == "extractive":
         # Extractive synthesis using quotes validated against context
@@ -118,15 +108,14 @@ def synthesize(task: str, grouped_context: List[Tuple[str, str, list[dict]]]) ->
             "- Use ONLY information present in Context; if insufficient, return an empty JSON array.\n\n"
             "Return format: a JSON array of objects with keys: quote, point. No extra keys."
         )
-        rsp = client.chat.completions.create(
-            model=model,
-            temperature=0.0,
-            messages=[
+        txt = chat(
+            [
                 {"role": "system", "content": prompt},
                 {"role": "user", "content": f"Task:\n{task}\n\nContext grouped by subquery:\n\n{big_ctx}"},
             ],
+            model=model,
+            temperature=0.0,
         )
-        txt = rsp.choices[0].message.content or "[]"
         txt = _strip_code_fences(txt)
         try:
             items = json.loads(txt)
@@ -166,12 +155,7 @@ def synthesize(task: str, grouped_context: List[Tuple[str, str, list[dict]]]) ->
             {"role": "system", "content": SYNTH_ATTRIB_PROMPT},
             {"role": "user", "content": f"Task: {task}\n\nContext grouped by subquery:\n\n{big_ctx}"},
         ]
-        rsp = client.chat.completions.create(
-            model=model,
-            temperature=0.2,
-            messages=messages,
-        )
-        ans = rsp.choices[0].message.content.strip()
+        ans = chat(messages, model=model, temperature=0.2).strip()
         return ans, used_all
 
 

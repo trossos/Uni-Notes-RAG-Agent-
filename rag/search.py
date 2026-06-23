@@ -1,10 +1,7 @@
 from __future__ import annotations
-import os
 from typing import List, Tuple
 
-from openai import OpenAI
-
-from .utils import get_collection, embed, dbg
+from .utils import get_collection, embed, dbg, chat, ensure_ollama
 from .config import load_config
 
 
@@ -138,11 +135,11 @@ def extractive_answer(question: str, context: str) -> str:
     """
     if not context.strip():
         return "I don't know based on the provided sources."
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        return "I don't know based on the provided sources."
-    client = OpenAI(api_key=api_key)
-    model = load_config().get("OPENAI_MODEL", "gpt-4o-mini")
+    try:
+        ensure_ollama()
+    except RuntimeError as e:
+        return f"Error contacting Ollama: {e}"
+    model = load_config().get("OLLAMA_CHAT_MODEL", "minimax-m3")
     prompt = (
         "You must answer strictly in JSON. Extract 2-6 evidence items from the Context that directly support answering the Question. "
         "Rules:\n"
@@ -156,8 +153,7 @@ def extractive_answer(question: str, context: str) -> str:
         {"role": "user", "content": f"Question:\n{question}\n\nContext:\n{context}"},
     ]
     try:
-        rsp = client.chat.completions.create(model=model, messages=messages, temperature=0.0)
-        txt = rsp.choices[0].message.content or "[]"
+        txt = chat(messages, model=model, temperature=0.0)
         txt = _strip_code_fences(txt)
         import json as _json
         items = []
@@ -187,29 +183,28 @@ def extractive_answer(question: str, context: str) -> str:
             parts.append(f"- {expl} {hdr}\n  Evidence: \"{q}\"")
         return "\n".join(parts)
     except Exception as e:
-        return f"Error calling OpenAI: {e}"
+        return f"Error calling Ollama: {e}"
 
 
 def attributive_answer(question: str, context: str) -> str:
     """Free-form but grounded: require citations per sentence, no outside knowledge, no quote validation."""
     if not context.strip():
         return "I don't know based on the provided sources."
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        return "I don't know based on the provided sources."
-    client = OpenAI(api_key=api_key)
-    model = load_config().get("OPENAI_MODEL", "gpt-4o-mini")
+    try:
+        ensure_ollama()
+    except RuntimeError as e:
+        return f"Error contacting Ollama: {e}"
+    model = load_config().get("OLLAMA_CHAT_MODEL", "minimax-m3")
     messages = [
         {"role": "system", "content": SYS_PROMPT_ATTRIBUTIVE},
         {"role": "user", "content": f"Question: {question}\n\nContext:\n{context}"},
     ]
     try:
-        rsp = client.chat.completions.create(model=model, messages=messages, temperature=0.2)
-        ans = rsp.choices[0].message.content.strip()
+        ans = chat(messages, model=model, temperature=0.2).strip()
         dbg(f"attributive: answer_len={len(ans)}")
         return ans
     except Exception as e:
-        return f"Error calling OpenAI: {e}"
+        return f"Error calling Ollama: {e}"
 
 
 def query(question: str, n_results: int = 5):

@@ -57,6 +57,58 @@ def embed(text: str) -> list[float]:
     return ollama.embeddings(model=model, prompt=text)["embedding"]
 
 
+def chat(messages: list[dict], model: str | None = None, temperature: float = 0.2, options: dict | None = None) -> str:
+    """Call a locally-served Ollama chat model and return the assistant text content.
+
+    Replaces the previous OpenAI-based chat path. Uses OLLAMA_CHAT_MODEL from config
+    by default (defaults to ``minimax-m3``).
+    """
+    try:
+        import ollama  # type: ignore
+    except Exception as e:  # pragma: no cover - surface clearly to the caller
+        raise RuntimeError(f"ollama package not available: {e}")
+    cfg = get_cfg()
+    chosen_model = model or cfg.get("OLLAMA_CHAT_MODEL", "minimax-m3")
+    base_url = cfg.get("OLLAMA_BASE_URL")
+    host = {"base_url": base_url} if base_url else None
+    kwargs = {"model": chosen_model, "messages": messages, "options": {"temperature": temperature, **(options or {})}}
+    if host:
+        kwargs["host"] = host["base_url"]
+    try:
+        rsp = ollama.chat(**kwargs)
+    except TypeError:
+        # Older ollama-python versions don't accept `host` kwarg the same way; retry
+        rsp = ollama.chat(model=chosen_model, messages=messages)
+    msg = rsp.get("message") if isinstance(rsp, dict) else None
+    if not msg:
+        return ""
+    content = msg.get("content") or ""
+    dbg(f"chat: model={chosen_model} temperature={temperature} response_len={len(content)}")
+    return content
+
+
+def ensure_ollama() -> None:
+    """Raise a helpful error early if Ollama isn't reachable / model missing."""
+    try:
+        import ollama  # type: ignore
+    except Exception as e:
+        raise RuntimeError(
+            "The 'ollama' Python package is required for chat. Install with: uv pip install ollama"
+        ) from e
+    cfg = get_cfg()
+    model = cfg.get("OLLAMA_CHAT_MODEL", "minimax-m3")
+    base_url = cfg.get("OLLAMA_BASE_URL")
+    try:
+        host_kw = {"host": base_url} if base_url else {}
+        ollama.show(model, **host_kw)  # type: ignore[arg-type]
+    except Exception as e:
+        raise RuntimeError(
+            f"Could not reach Ollama model '{model}'"
+            + (f" at {base_url}" if base_url else "")
+            + f". Make sure Ollama is running and the model is pulled (`ollama pull {model}`). Underlying error: {e}"
+        ) from e
+
+
 class _DummyCollection:
     def count(self) -> int:
         return 0

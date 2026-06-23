@@ -9,7 +9,7 @@ Features
 - Images (png/jpg/jpeg): OCR for handwritten/printed notes
 - Chunking with overlap; embeddings via Ollama nomic-embed-text
 - Vector store: Chroma (persisted locally)
-- Q&A using OpenAI Chat models with grounded citations (context-only), selectable modes
+- Q&A using a local Ollama chat model (default: `minimax-m3`) with grounded citations (context-only), selectable modes
 
 Quick start (with uv)
 1) System dependencies (recommended for best OCR)
@@ -34,11 +34,10 @@ Quick start (with uv)
 3) Configure
    cp config.example.yaml config.yaml
    # Edit NOTES_DIRS to point at your notes folders
-   # Ensure you have an OPENAI_API_KEY in your environment for Q&A
 
 4) Models
    ollama pull nomic-embed-text
-   export OPENAI_API_KEY=your_key_here
+   ollama pull minimax-m3   # default chat/answer/judge model (no API key needed)
 
 5) Ingest
    uv run -m cli ingest
@@ -61,7 +60,7 @@ Quick start (with uv)
    #   {"id": ..., "question": ..., "gold_answer": ..., "gold_points": [..]}
    uv run -m cli eval --data eval/gold_examples.jsonl --k 6 --mode attributive --out eval/results.jsonl --debug
    # Heuristics: per-sentence citation presence; semantic similarity to cited chunk (cosine >= EVAL_SIM_THRESHOLD)
-   # Judge: two LLM rubrics if OPENAI_API_KEY set
+   # Judge: two LLM rubrics run against the same OLLAMA_CHAT_MODEL
    #   - grounded: score vs provided context (correctness, completeness, citation_quality, clarity_concision)
    #   - vs_gold: score vs gold reference only (correctness, completeness, clarity_concision)
    # Additional gold metrics: text F1 vs gold answer; embedding similarity; gold_points coverage ratio
@@ -88,7 +87,8 @@ Config
 - EXCLUDE_GLOBS: optional ignore patterns
 - CHUNK_MAX_CHARS / CHUNK_OVERLAP_CHARS: chunking controls
 - OLLAMA_EMBED_MODEL: embeddings model (default: nomic-embed-text)
-- OPENAI_MODEL: chat model for answers (e.g., gpt-4o-mini, gpt-4o, gpt-4.1-mini)
+- OLLAMA_CHAT_MODEL: chat model used for Q&A, agentic reasoning, and the eval judge (default: minimax-m3)
+- OLLAMA_BASE_URL: Ollama server URL (default: http://localhost:11434)
 - ANSWERING_MODE: "attributive" (free-form but cite each sentence; best balance) or "extractive" (verbatim quotes + validation; strict, lowest hallucination)
 - CHROMA_MAX_DISTANCE: retrieval cutoff (cosine distance). Lower = stricter. Default 0.35
 - CHROMA_RELAX_STEPS: progressive relax cutoffs if too few hits, e.g., [0.45, 0.6]

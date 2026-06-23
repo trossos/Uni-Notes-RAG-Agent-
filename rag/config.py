@@ -10,7 +10,9 @@ DEFAULTS = {
     "CHUNK_MAX_CHARS": 4000,
     "CHUNK_OVERLAP_CHARS": 500,
     "OLLAMA_EMBED_MODEL": "nomic-embed-text",
-    "OPENAI_MODEL": "gpt-4o-mini",
+    # Chat / answer / judge model served locally by Ollama (replaces OpenAI)
+    "OLLAMA_CHAT_MODEL": "minimax-m3",
+    "OLLAMA_BASE_URL": "http://localhost:11434",
     # Debug prints
     "DEBUG": False,
     # Answering mode: "extractive" (verbatim quotes, strict) or "attributive" (free-form but cite each sentence)

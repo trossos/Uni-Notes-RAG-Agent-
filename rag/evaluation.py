@@ -1,7 +1,6 @@
 from __future__ import annotations
 import json
 import math
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,9 +8,8 @@ from typing import Dict, List, Tuple, Optional
 
 from .search import search as search_raw
 from .search import _relaxed_filter, format_context, attributive_answer, extractive_answer
-from .utils import embed, dbg
+from .utils import embed, dbg, chat, ensure_ollama
 from .config import load_config
-from openai import OpenAI
 
 
 # Match any header token like: [source: /path p=5 c=2]
@@ -153,89 +151,118 @@ JUDGE_VS_GOLD_PROMPT = (
 )
 
 
-def _call_function_judge(client: OpenAI, model: str, system_prompt: str, user_content: str, func_name: str, schema: Dict) -> Dict[str, object]:
+def _strip_code_fences(s: str) -> str:
+    t = (s or "").strip()
+    if t.startswith("```"):
+        t = t.split("\n", 1)[1] if "\n" in t else ""
+        t = t.rsplit("```", 1)[0]
+    return t.strip()
+
+
+def _coerce_int(v, default: int = 1) -> int:
     try:
-        rsp = client.chat.completions.create(
-            model=model,
-            temperature=0.0,
-            messages=[
+        n = int(float(v))
+    except Exception:
+        return default
+    return max(1, min(5, n))
+
+
+def _coerce_rationale(v) -> Dict[str, str]:
+    if not isinstance(v, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for k, val in v.items():
+        out[str(k)] = "" if val is None else str(val)
+    return out
+
+
+def _parse_judge_json(txt: str) -> Optional[Dict[str, object]]:
+    txt = _strip_code_fences(txt)
+    if not txt:
+        return None
+    # Try a few extraction strategies: direct, first {...} block, or last {...} block
+    candidates = [txt]
+    first = txt.find("{")
+    last = txt.rfind("}")
+    if first != -1 and last != -1 and last > first:
+        candidates.append(txt[first:last + 1])
+    for c in candidates:
+        try:
+            obj = json.loads(c)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
+    return None
+
+
+def _call_ollama_judge(system_prompt: str, user_content: str, model: str) -> Dict[str, object]:
+    try:
+        ensure_ollama()
+    except RuntimeError as e:
+        return {"error": str(e)}
+    try:
+        txt = chat(
+            [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
-            tools=[{
-                "type": "function",
-                "function": {
-                    "name": func_name,
-                    "description": "Return scores according to the schema.",
-                    "parameters": schema,
-                },
-            }],
-            tool_choice={"type": "function", "function": {"name": func_name}},
+            model=model,
+            temperature=0.0,
         )
-        tool_calls = rsp.choices[0].message.tool_calls or []
-        if not tool_calls:
-            return {"error": "no_tool_call"}
-        args_str = tool_calls[0].function.arguments or "{}"
-        return json.loads(args_str)
     except Exception as e:
         return {"error": str(e)}
+    obj = _parse_judge_json(txt)
+    if obj is None:
+        return {"error": "parse_failed", "raw": txt}
+    return obj
 
 
-JUDGE_GROUNDED_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "correctness": {"type": "integer", "minimum": 1, "maximum": 5},
-        "completeness": {"type": "integer", "minimum": 1, "maximum": 5},
-        "citation_quality": {"type": "integer", "minimum": 1, "maximum": 5},
-        "clarity_concision": {"type": "integer", "minimum": 1, "maximum": 5},
-        "rationale": {
-            "type": "object",
-            "additionalProperties": {"type": "string"}
-        },
-    },
-    "required": ["correctness", "completeness", "citation_quality", "clarity_concision", "rationale"],
-}
+JUDGE_GROUNDED_SCHEMA_HINT = (
+    "Return strict JSON with integer scores 1-5 for: correctness, completeness, citation_quality, clarity_concision. "
+    "Also include a 'rationale' object mapping each dimension to a short string."
+)
 
 
 def judge_grounded(question: str, answer: str, context_text: str, model: str) -> Dict[str, object]:
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        return {"error": "OPENAI_API_KEY not set"}
-    client = OpenAI(api_key=api_key)
     user = (
         "Question:\n" + question +
         "\n\nAnswer:\n" + answer +
         "\n\nGrounding Context (snippets):\n" + context_text
     )
-    return _call_function_judge(client, model, JUDGE_GROUNDED_PROMPT, user, "submit_scores_grounded", JUDGE_GROUNDED_SCHEMA)
+    raw = _call_ollama_judge(JUDGE_GROUNDED_PROMPT + "\n" + JUDGE_GROUNDED_SCHEMA_HINT, user, model)
+    if "error" in raw:
+        return raw
+    return {
+        "correctness": _coerce_int(raw.get("correctness")),
+        "completeness": _coerce_int(raw.get("completeness")),
+        "citation_quality": _coerce_int(raw.get("citation_quality")),
+        "clarity_concision": _coerce_int(raw.get("clarity_concision")),
+        "rationale": _coerce_rationale(raw.get("rationale")),
+    }
 
 
-JUDGE_VS_GOLD_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "correctness": {"type": "integer", "minimum": 1, "maximum": 5},
-        "completeness": {"type": "integer", "minimum": 1, "maximum": 5},
-        "clarity_concision": {"type": "integer", "minimum": 1, "maximum": 5},
-        "rationale": {
-            "type": "object",
-            "additionalProperties": {"type": "string"}
-        },
-    },
-    "required": ["correctness", "completeness", "clarity_concision", "rationale"],
-}
+JUDGE_VS_GOLD_SCHEMA_HINT = (
+    "Return strict JSON with integer scores 1-5 for: correctness, completeness, clarity_concision. "
+    "Also include a 'rationale' object mapping each dimension to a short string."
+)
 
 
 def judge_vs_gold(question: str, answer: str, gold_answer: str, model: str) -> Dict[str, object]:
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        return {"error": "OPENAI_API_KEY not set"}
-    client = OpenAI(api_key=api_key)
     user = (
         "Question:\n" + question +
         "\n\nAnswer:\n" + answer +
         "\n\nGold Reference:\n" + gold_answer
     )
-    return _call_function_judge(client, model, JUDGE_VS_GOLD_PROMPT, user, "submit_scores_vs_gold", JUDGE_VS_GOLD_SCHEMA)
+    raw = _call_ollama_judge(JUDGE_VS_GOLD_PROMPT + "\n" + JUDGE_VS_GOLD_SCHEMA_HINT, user, model)
+    if "error" in raw:
+        return raw
+    return {
+        "correctness": _coerce_int(raw.get("correctness")),
+        "completeness": _coerce_int(raw.get("completeness")),
+        "clarity_concision": _coerce_int(raw.get("clarity_concision")),
+        "rationale": _coerce_rationale(raw.get("rationale")),
+    }
 
 
 # Simple text overlap F1 and embedding similarity vs gold
@@ -279,7 +306,7 @@ def points_coverage(answer: str, points: List[str], th: float = 0.65) -> Dict[st
 def run_eval(dataset_path: str, out_path: Optional[str] = None, n_results: int = 5, mode: Optional[str] = None, do_judge: bool = True) -> Dict[str, object]:
     cfg = load_config()
     sim_th = float(cfg.get("EVAL_SIM_THRESHOLD", 0.65))
-    model = cfg.get("OPENAI_MODEL", "gpt-4o-mini")
+    model = cfg.get("OLLAMA_CHAT_MODEL", "minimax-m3")
     mode_l = (mode or cfg.get("ANSWERING_MODE", "attributive")).lower()
 
     ds = load_dataset(dataset_path)
