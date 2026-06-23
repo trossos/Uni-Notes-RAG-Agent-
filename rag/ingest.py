@@ -12,7 +12,7 @@ import chromadb
 
 from .config import load_config
 from .ocr import ocr_image, ocr_pdf_to_text_layer
-from .utils import chunk_text, embed, get_collection, hash_file
+from .utils import chunk_text, embed, get_collection, hash_file, dbg
 
 
 TEXT_EXTS = {".txt", ".md"}
@@ -44,6 +44,7 @@ def extract_pdf_text(path: Path) -> List[Tuple[str, dict]]:
     # Try ocrmypdf first if no text in the entire doc
     has_any_text = any(len(page.get_text("text").strip()) > 20 for page in doc)
     if not has_any_text and ocr_pdf_to_text_layer(str(path), str(path.with_suffix(".ocr.pdf"))):
+        dbg(f"ocrmypdf: added text layer for {path}")
         doc.close()
         path = path.with_suffix(".ocr.pdf")
         doc = fitz.open(path)
@@ -55,6 +56,7 @@ def extract_pdf_text(path: Path) -> List[Tuple[str, dict]]:
             pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))  # 2x for better OCR
             img = Image.open(io.BytesIO(pix.tobytes("png")))
             text = ocr_image(img, psm=6)
+            dbg(f"page OCR fallback: {path} page {page_num}")
         md = {"source": str(path), "page": page_num}
         results.append((text, md))
     doc.close()
@@ -115,6 +117,7 @@ def ingest(rebuild: bool = False):
     include_exts = cfg["INCLUDE_EXTS"] + list(TEXT_EXTS)
 
     files = list(iter_files(cfg["NOTES_DIRS"], include_exts, cfg["EXCLUDE_GLOBS"]))
+    dbg(f"ingest: found {len(files)} files")
     if not files:
         print("No files found to index. Check NOTES_DIRS in config.yaml")
         return
@@ -130,12 +133,15 @@ def ingest(rebuild: bool = False):
         except Exception:
             fhash = None
         if fhash and fhash in seen_hashes:
+            dbg(f"ingest: skip unchanged {path}")
             continue
+        dbg(f"ingest: processing {path}")
         try:
             pages = extract_text(path)
         except Exception as e:
             print(f"[skip] {path}: {e}")
             continue
+        dbg(f"ingest: extracted {len(pages)} page(s) from {path}")
         # Chunk and upsert
         ids, embeddings, documents, metadatas = [], [], [], []
         for page_text, md in pages:
@@ -154,6 +160,7 @@ def ingest(rebuild: bool = False):
                     "file_hash": fhash,
                 })
         if ids:
+            dbg(f"ingest: upserting {len(ids)} chunks for {path}")
             coll.upsert(ids=ids, embeddings=embeddings, documents=documents, metadatas=metadatas)
             added += len(ids)
     print(f"Added/updated {added} chunks")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import hashlib
+import os
 from pathlib import Path
 from typing import List
 
@@ -14,6 +15,18 @@ def get_cfg():
     if _cfg is None:
         _cfg = load_config()
     return _cfg
+
+
+def is_debug() -> bool:
+    cfg = get_cfg()
+    if os.getenv("NOTES_RAG_DEBUG"):
+        return True
+    return bool(cfg.get("DEBUG", False))
+
+
+def dbg(msg: str):
+    if is_debug():
+        print(f"[debug] {msg}")
 
 
 def chunk_text(text: str, max_chars: int | None = None, overlap_chars: int | None = None) -> List[str]:
@@ -37,7 +50,7 @@ def embed(text: str) -> list[float]:
     try:
         import ollama  # type: ignore
     except Exception:
-        # Return a dummy vector; callers should avoid using it when no index is present
+        dbg("ollama not available; returning dummy embedding")
         return [0.0]
     cfg = get_cfg()
     model = cfg.get("OLLAMA_EMBED_MODEL", "nomic-embed-text")
@@ -56,6 +69,7 @@ def get_client():
     try:
         import chromadb  # type: ignore
     except Exception:
+        dbg("chromadb not available; using dummy collection")
         return None
     return chromadb.PersistentClient(path=str((Path(__file__).resolve().parent.parent / "chroma_db")))
 

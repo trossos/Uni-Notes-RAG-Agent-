@@ -4,12 +4,12 @@ from typing import List, Tuple
 
 from openai import OpenAI
 
-from .utils import get_collection, embed
+from .utils import get_collection, embed, dbg
 from .config import load_config
 
 
-# Stricter grounding for generative fallback (not default now)
-SYS_PROMPT = (
+# Grounded free-form answering (attributive): cite every sentence, context-only
+SYS_PROMPT_ATTRIBUTIVE = (
     "You are a grounded study assistant. Use ONLY the provided context snippets to answer. "
     "Every sentence that contains information must end with a citation taken from the bracketed headers in the context, e.g., [source: /path p=5 c=2]. "
     "If the context is insufficient, answer: 'I don't know based on the provided sources.' Do NOT use prior knowledge."
@@ -19,16 +19,24 @@ SYS_PROMPT = (
 def search(query: str, n_results: int = 5):
     coll = get_collection()
     if coll.count() == 0:
+        dbg("search: collection empty")
         return {"documents": [[]], "metadatas": [[]], "distances": [[]]}
     q_emb = embed(query)
     cfg = load_config()
     max_cand = int(cfg.get("CHROMA_MAX_CANDIDATES", max(n_results, 10)))
+    n_req = max(n_results, max_cand)
+    dbg(f"search: query='{query}' | request candidates={n_req}")
     # Ask Chroma to return distances and more candidates; we'll filter ourselves
-    return coll.query(
+    res = coll.query(
         query_embeddings=[q_emb],
-        n_results=max(n_results, max_cand),
+        n_results=n_req,
         include=["documents", "metadatas", "distances"],
     )  # type: ignore
+    dists = res.get("distances", [[]])[0]
+    if dists:
+        ds = ", ".join(f"{d:.3f}" for d in dists[:5] if d is not None)
+        dbg(f"search: top distances (first 5): {ds}")
+    return res
 
 
 def _relaxed_filter(results, n_results: int):
@@ -50,23 +58,32 @@ def _relaxed_filter(results, n_results: int):
         kept = [(d, m, dist) for d, m, dist in triples if dist is not None and dist <= cut and d]
         return kept[: n_results]
 
+    dbg(f"filter: candidates={len(triples)} base_cutoff={base} relax={relax_steps} min_keep={min_keep}")
     # Try base cutoff first
     kept = apply_cutoff(base)
+    used_cutoff = base if len(kept) >= min_keep else None
     if len(kept) >= min_keep:
-        pass
+        dbg(f"filter: kept {len(kept)} with cutoff {base}")
     else:
         # Relax progressively
         for cut in relax_steps:
-            kept = apply_cutoff(cut)
-            if len(kept) >= min_keep:
+            tmp = apply_cutoff(cut)
+            if len(tmp) >= min_keep:
+                kept = tmp
+                used_cutoff = cut
+                dbg(f"filter: kept {len(kept)} with relaxed cutoff {cut}")
                 break
         # If still too few, fall back to top-n unfiltered (best available)
         if len(kept) < min_keep:
             kept = [(d, m, dist) for d, m, dist in triples if d][: n_results]
+            dbg(f"filter: fallback to top-{n_results} unfiltered; kept {len(kept)}")
 
     if not kept:
+        dbg("filter: no results kept after filtering")
         return {"documents": [[]], "metadatas": [[]], "distances": [[]]}
     docs_f, metas_f, dists_f = zip(*kept)
+    ds = ", ".join(f"{d:.3f}" for d in list(dists_f)[:5] if d is not None)
+    dbg(f"filter: final kept={len(docs_f)} | distances (first 5): {ds}")
     return {"documents": [list(docs_f)], "metadatas": [list(metas_f)], "distances": [list(dists_f)]}
 
 
@@ -90,6 +107,7 @@ def format_context(results) -> Tuple[str, List[dict]]:
         used.append({"source": src, "page": page, "chunk": chunk})
         header = f"[source: {src} p={page} c={chunk}]"
         parts.append(f"{header}\n{d}")
+    dbg(f"format_context: kept {len(parts)} chunks")
     return "\n\n---\n\n".join(parts), used
 
 
@@ -149,6 +167,7 @@ def extractive_answer(question: str, context: str) -> str:
                 items = []
         except Exception:
             items = []
+        dbg(f"extractive: items_returned={len(items)}")
         validated = []
         for it in items:
             q = (it.get("quote") or "").strip()
@@ -159,6 +178,7 @@ def extractive_answer(question: str, context: str) -> str:
             pos = context.find(q)
             header = _find_header_before(context, pos)
             validated.append((expl, q, header))
+        dbg(f"extractive: validated_items={len(validated)}")
         if not validated:
             return "I don't know based on the provided sources."
         # Compose answer with explanation + quoted evidence + header
@@ -170,9 +190,36 @@ def extractive_answer(question: str, context: str) -> str:
         return f"Error calling OpenAI: {e}"
 
 
+def attributive_answer(question: str, context: str) -> str:
+    """Free-form but grounded: require citations per sentence, no outside knowledge, no quote validation."""
+    if not context.strip():
+        return "I don't know based on the provided sources."
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        return "I don't know based on the provided sources."
+    client = OpenAI(api_key=api_key)
+    model = load_config().get("OPENAI_MODEL", "gpt-4o-mini")
+    messages = [
+        {"role": "system", "content": SYS_PROMPT_ATTRIBUTIVE},
+        {"role": "user", "content": f"Question: {question}\n\nContext:\n{context}"},
+    ]
+    try:
+        rsp = client.chat.completions.create(model=model, messages=messages, temperature=0.2)
+        ans = rsp.choices[0].message.content.strip()
+        dbg(f"attributive: answer_len={len(ans)}")
+        return ans
+    except Exception as e:
+        return f"Error calling OpenAI: {e}"
+
+
 def query(question: str, n_results: int = 5):
     raw = search(question, n_results=n_results)
     filtered = _relaxed_filter(raw, n_results=n_results)
     ctx, used = format_context(filtered)
-    ans = extractive_answer(question, ctx)
+    mode = load_config().get("ANSWERING_MODE", "attributive").lower()
+    dbg(f"query: mode={mode} n_results={n_results} context_len={len(ctx)} used_chunks={len(used)}")
+    if mode == "extractive":
+        ans = extractive_answer(question, ctx)
+    else:
+        ans = attributive_answer(question, ctx)
     return ans, used

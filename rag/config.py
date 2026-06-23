@@ -11,6 +11,10 @@ DEFAULTS = {
     "CHUNK_OVERLAP_CHARS": 500,
     "OLLAMA_EMBED_MODEL": "nomic-embed-text",
     "OPENAI_MODEL": "gpt-4o-mini",
+    # Debug prints
+    "DEBUG": False,
+    # Answering mode: "extractive" (verbatim quotes, strict) or "attributive" (free-form but cite each sentence)
+    "ANSWERING_MODE": "attributive",
     # Retrieval filtering: cosine distance threshold; lower is closer
     "CHROMA_MAX_DISTANCE": 0.35,
     # If too few results after filtering, progressively relax cutoff(s)
@@ -18,7 +22,9 @@ DEFAULTS = {
     # Ensure we keep at least this many results before answering (if available)
     "CHROMA_MIN_RESULTS": 2,
     # Query more candidates from Chroma to improve recall before filtering
-    "CHROMA_MAX_CANDIDATES": 20,
+    "CHROMA_MAX_CANDIDATES": 5,
+    # Eval similarity threshold (cosine sim) for sentence->cited-chunk grounding
+    "EVAL_SIM_THRESHOLD": 0.65,
 }
 
 
