@@ -57,6 +57,16 @@ def embed(text: str) -> list[float]:
     return ollama.embeddings(model=model, prompt=text)["embedding"]
 
 
+def _make_client():
+    """Return an ollama.Client configured with OLLAMA_BASE_URL (if set)."""
+    import ollama  # type: ignore
+    cfg = get_cfg()
+    base_url = cfg.get("OLLAMA_BASE_URL")
+    if base_url:
+        return ollama.Client(host=base_url)
+    return ollama.Client()
+
+
 def chat(messages: list[dict], model: str | None = None, temperature: float = 0.2, options: dict | None = None) -> str:
     """Call a locally-served Ollama chat model and return the assistant text content.
 
@@ -69,16 +79,9 @@ def chat(messages: list[dict], model: str | None = None, temperature: float = 0.
         raise RuntimeError(f"ollama package not available: {e}")
     cfg = get_cfg()
     chosen_model = model or cfg.get("OLLAMA_CHAT_MODEL", "minimax-m3")
-    base_url = cfg.get("OLLAMA_BASE_URL")
-    host = {"base_url": base_url} if base_url else None
-    kwargs = {"model": chosen_model, "messages": messages, "options": {"temperature": temperature, **(options or {})}}
-    if host:
-        kwargs["host"] = host["base_url"]
-    try:
-        rsp = ollama.chat(**kwargs)
-    except TypeError:
-        # Older ollama-python versions don't accept `host` kwarg the same way; retry
-        rsp = ollama.chat(model=chosen_model, messages=messages)
+    client = _make_client()
+    opts = {"temperature": temperature, **(options or {})}
+    rsp = client.chat(model=chosen_model, messages=messages, options=opts)
     msg = rsp.get("message") if isinstance(rsp, dict) else None
     if not msg:
         return ""
@@ -88,7 +91,12 @@ def chat(messages: list[dict], model: str | None = None, temperature: float = 0.
 
 
 def ensure_ollama() -> None:
-    """Raise a helpful error early if Ollama isn't reachable / model missing."""
+    """Raise a helpful error early if Ollama isn't reachable / model missing.
+
+    Tries the configured OLLAMA_BASE_URL first, then falls back to 127.0.0.1 if
+    'localhost' doesn't resolve (common when Ollama runs in Docker or the system
+    has IPv6-only resolution for localhost).
+    """
     try:
         import ollama  # type: ignore
     except Exception as e:
@@ -98,15 +106,34 @@ def ensure_ollama() -> None:
     cfg = get_cfg()
     model = cfg.get("OLLAMA_CHAT_MODEL", "minimax-m3")
     base_url = cfg.get("OLLAMA_BASE_URL")
-    try:
-        host_kw = {"host": base_url} if base_url else {}
-        ollama.show(model, **host_kw)  # type: ignore[arg-type]
-    except Exception as e:
-        raise RuntimeError(
-            f"Could not reach Ollama model '{model}'"
-            + (f" at {base_url}" if base_url else "")
-            + f". Make sure Ollama is running and the model is pulled (`ollama pull {model}`). Underlying error: {e}"
-        ) from e
+
+    candidates = []
+    if base_url:
+        candidates.append(base_url)
+    candidates.append("http://127.0.0.1:11434")
+
+    last_err: Exception | None = None
+    for url in candidates:
+        try:
+            client = ollama.Client(host=url)
+            client.show(model)
+            return  # success
+        except TypeError as e:
+            # Older ollama-python: show() may not accept a Client; try the module-level call
+            try:
+                ollama.show(model)
+                return
+            except Exception as e2:
+                last_err = e2
+        except Exception as e:
+            last_err = e
+
+    tried = ", ".join(candidates)
+    raise RuntimeError(
+        f"Could not reach Ollama model '{model}' (tried: {tried}). "
+        f"Make sure Ollama is running and the model is pulled (`ollama pull {model}`). "
+        f"Underlying error: {last_err}"
+    )
 
 
 class _DummyCollection:
